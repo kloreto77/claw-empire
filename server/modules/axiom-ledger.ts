@@ -33,9 +33,13 @@ export type IocSettlement = {
   runId: string;
   fxSnapshotId: string;
   averagePrice: string | null;
+  dueMs?: number;
+  lotId?: string;
   result: "FILLED" | "PARTIAL_CANCELLED" | "CANCELLED";
   reason: string;
 };
+
+export type AxiomLot = { id: string; symbol: string; qty: number; due_ms: number };
 
 export class AxiomLedger {
  constructor(private db:DatabaseSync){
@@ -54,7 +58,14 @@ export class AxiomLedger {
     receipt TEXT NOT NULL
   );
   CREATE UNIQUE INDEX IF NOT EXISTS axiom_ledger_ioc_book
-    ON axiom_ledger_ioc(symbol,side,sequence) WHERE consumed=1;`);
+    ON axiom_ledger_ioc(symbol,side,sequence) WHERE consumed=1;
+  CREATE TABLE IF NOT EXISTS axiom_ledger_lots (
+    id TEXT PRIMARY KEY REFERENCES axiom_ledger_ioc(id),
+    symbol TEXT NOT NULL,
+    qty INTEGER NOT NULL CHECK(qty>=0),
+    due_ms INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS axiom_ledger_open_lots ON axiom_ledger_lots(due_ms,id) WHERE qty>0;`);
  }
  private transaction<T>(fn:()=>T):T{this.db.exec("BEGIN IMMEDIATE");try{const r=fn();this.db.exec("COMMIT");return r;}catch(e){this.db.exec("ROLLBACK");throw e;}}
  private roll(ts:number){
@@ -114,6 +125,22 @@ export class AxiomLedger {
    return this.db.prepare("SELECT * FROM axiom_ledger_fills WHERE id=?").get(id) as Fill;
  }
 
+ expediteLot(id: string, ts: number): boolean {
+  key(id);
+  localDay(ts);
+  return Number(this.db.prepare("UPDATE axiom_ledger_lots SET due_ms=? WHERE id=? AND qty>0 AND due_ms>?")
+    .run(ts, id, ts).changes) === 1;
+ }
+
+ openLots(): AxiomLot[] {
+  return this.db.prepare("SELECT id,symbol,qty,due_ms FROM axiom_ledger_lots WHERE qty>0 ORDER BY due_ms,id")
+    .all() as AxiomLot[];
+ }
+
+ hasIoc(id: string): boolean {
+  return Boolean(this.db.prepare("SELECT 1 FROM axiom_ledger_ioc WHERE id=?").get(key(id)));
+ }
+
  iocReceipt(id: string, fingerprint: string): IocReceipt | null {
   const row = this.db.prepare("SELECT fingerprint,receipt FROM axiom_ledger_ioc WHERE id=?")
     .get(key(id)) as {fingerprint: string; receipt: string} | undefined;
@@ -148,6 +175,15 @@ export class AxiomLedger {
 
     let fill: Fill | null = null;
     if (consumed) {
+      if (order.lotId !== undefined) {
+        const lot = this.db.prepare("SELECT symbol,qty FROM axiom_ledger_lots WHERE id=?").get(key(order.lotId));
+        if (order.side !== "sell" || lot?.symbol !== order.symbol || typeof lot.qty !== "number" || lot.qty < order.qty) {
+          throw Error("lote sem quantidade para saída");
+        }
+      }
+      if (order.dueMs !== undefined && (order.side !== "buy" || !Number.isSafeInteger(order.dueMs) || order.dueMs <= ts)) {
+        throw Error("prazo de saída inválido");
+      }
       const ledgerId = "ioc:" + order.id;
       const reservation = order.side === "buy" ? ledgerId : undefined;
       if (reservation) this.reserveInTransaction(reservation, order.symbol, order.reservation, ts);
@@ -161,6 +197,20 @@ export class AxiomLedger {
       fxSnapshotId: order.fxSnapshotId, averagePrice: order.averagePrice, ts, fill};
     this.db.prepare("INSERT INTO axiom_ledger_ioc VALUES(?,?,?,?,?,?,?,?)")
       .run(order.id, order.fingerprint, order.runId, order.symbol, order.side, order.sequence, Number(consumed), JSON.stringify(receipt));
+    if (fill && order.dueMs !== undefined) {
+      this.db.prepare("INSERT INTO axiom_ledger_lots VALUES(?,?,?,?)").run(order.id, order.symbol, fill.qty, order.dueMs);
+    }
+    if (fill && order.side === "sell") {
+      let remaining = fill.qty;
+      const lots = this.openLots();
+      for (const lot of lots) {
+        if (lot.symbol !== order.symbol || (order.lotId && lot.id !== order.lotId)) continue;
+        const sold = Math.min(lot.qty, remaining);
+        this.db.prepare("UPDATE axiom_ledger_lots SET qty=qty-? WHERE id=?").run(sold, lot.id);
+        remaining -= sold;
+        if (!remaining) break;
+      }
+    }
     return receipt;
   });
  }

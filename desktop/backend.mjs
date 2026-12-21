@@ -11,7 +11,9 @@ function idleForUpdate() {
       .get();
     const working = db.prepare("SELECT 1 FROM agents WHERE status = 'working' LIMIT 1").get();
     const dispatch = db.prepare("SELECT 1 FROM desk_agent_schedules WHERE in_flight = 1 LIMIT 1").get();
-    return !active && !working && !dispatch;
+    const lotsTable = db.prepare("SELECT 1 FROM sqlite_master WHERE name='axiom_ledger_lots' AND type='table'").get();
+    const openLots = lotsTable && db.prepare("SELECT 1 FROM axiom_ledger_lots WHERE qty>0 LIMIT 1").get();
+    return !active && !working && !dispatch && !openLots;
   } catch {
     return false;
   } finally {

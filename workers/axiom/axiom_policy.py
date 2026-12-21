@@ -89,10 +89,14 @@ def allocation_grid(remaining_cents,cash_cents):
     cap=min(remaining_cents,cash_cents,200000)
     return sorted(set([0,*range(5000,cap+1,5000),cap]))
 
-def choose_allocation(gates,remaining_cents,cash_cents,baseline_pnl,scenarios):
+def choose_allocation(gates,remaining_cents,cash_cents,baseline_pnl,scenarios,*,research_shadow=False):
     """Scenarios keyed by (horizon minutes, debit cents), with incremental net P&L
     vectors aligned to baseline_pnl. This function cannot authorize a fill."""
     veto=gates.vetoes()
+    if research_shadow:
+        # Hypothetical wallets generate prospective evidence before human approval.
+        # All scientific market/uncertainty/economic vetoes still apply.
+        veto=[reason for reason in veto if reason not in ("HOLDOUT","APPROVAL")]
     if veto:return {"debit_cents":0,"reason":"VETO","vetoes":veto}
     grid=set(allocation_grid(remaining_cents,cash_cents))
     baseline=np.asarray(baseline_pnl,dtype=float)

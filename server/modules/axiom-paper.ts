@@ -3,14 +3,14 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { AxiomLedger, localDay, QTY_SCALE, type IocSettlement } from "./axiom-ledger.ts";
 
-type Snapshot = {
+export type PaperSnapshot = {
   run_id: string;
   book: { symbol: string; seq: number; event_ms: number; receive_ms: number; bids: string[][]; asks: string[][] };
   fx: { bid: string; ask: string; receive_ms: number; snapshot_id: string };
   rules: { qty_step: string; min_qty: string; min_notional: string; max_qty: string };
 };
 
-type Intent = {
+export type PaperIntent = {
   id: string;
   symbol: string;
   side: "buy" | "sell";
@@ -21,10 +21,12 @@ type Intent = {
   strategyVersion: string;
   modelVersion: string;
   paperOnly: true;
+  dueMs?: number;
+  lotId?: string;
 };
 
-type MatchRequest = Omit<Snapshot, "run_id"> & {
-  intent: Pick<Intent, "id" | "symbol" | "side" | "quantity" | "decision_ms" | "expiry_ms"> &
+type MatchRequest = Omit<PaperSnapshot, "run_id"> & {
+  intent: Pick<PaperIntent, "id" | "symbol" | "side" | "quantity" | "decision_ms" | "expiry_ms"> &
     { reservation_brl: string; held_quantity: string };
   now_ms: number;
 };
@@ -46,17 +48,18 @@ type PaperPolicy = {
   // Supplied only by Mesa's internal authorization and quantitative execution
   // path. Neither agent requests nor supervisor reports can supply these checks.
   approved: (strategy: string, model: string, now: number) => boolean;
-  checkEntry: (intent: Intent, market: Snapshot, state: ReturnType<AxiomLedger["status"]>, now: number) => boolean;
+  checkEntry: (intent: PaperIntent, market: PaperSnapshot, state: ReturnType<AxiomLedger["status"]>, now: number) => boolean;
+  checkFill?: (intent: PaperIntent, cents: number, qty: number) => boolean;
 };
 
-function fromUnits(amount: number, scale: number) {
+export function fromUnits(amount: number, scale: number) {
   const width = scale === QTY_SCALE ? 8 : 2;
   const base = BigInt(scale);
   const units = BigInt(amount);
   return `${units / base}.${String(units % base).padStart(width, "0")}`;
 }
 
-function toUnits(amount: unknown, decimals: number) {
+export function toUnits(amount: unknown, decimals: number) {
   if (typeof amount !== "string" || !/^\d{1,16}(?:\.\d{1,18})?$/.test(amount)) throw Error("decimal IOC inválido");
   const [whole, fraction = ""] = amount.split(".");
   if (/[1-9]/.test(fraction.slice(decimals))) throw Error("precisão IOC não suportada");
@@ -113,7 +116,7 @@ export function runAxiomMatcher(request: MatchRequest): Promise<MatchResult> {
   });
 }
 
-const latestSnapshot = (snapshot: Snapshot, now: number) =>
+const latestSnapshot = (snapshot: PaperSnapshot, now: number) =>
   now - snapshot.book.receive_ms >= 0 && now - snapshot.book.receive_ms <= 3000 &&
   now - snapshot.book.event_ms >= 0 && now - snapshot.book.event_ms <= 3000 &&
   now - snapshot.fx.receive_ms >= 0 && now - snapshot.fx.receive_ms <= 60000;
@@ -138,13 +141,13 @@ export function createAxiomPaperExecution(
   function resume() {
     if (policy) paused = false;
   }
-  async function execute(intent: Intent, market: Snapshot) {
+  async function execute(intent: PaperIntent, market: PaperSnapshot) {
     if (!policy || intent.paperOnly !== true) throw Error("carteira sem autorização científica e humana");
     const buying = intent.side === "buy";
     const id = intent.id;
     const fingerprint = createHash("sha256").update(JSON.stringify([
       intent.symbol, intent.side, intent.quantity, intent.decision_ms, intent.expiry_ms,
-      intent.reserveCents, intent.strategyVersion, intent.modelVersion, market.run_id,
+      intent.reserveCents, intent.strategyVersion, intent.modelVersion, intent.dueMs ?? null, intent.lotId ?? null, market.run_id,
       market.book.seq, market.book.event_ms, market.book.receive_ms, market.book.bids, market.book.asks,
       market.fx.snapshot_id, market.fx.receive_ms, market.fx.bid, market.fx.ask,
       market.rules.qty_step, market.rules.min_qty, market.rules.min_notional, market.rules.max_qty,
@@ -194,11 +197,15 @@ export function createAxiomPaperExecution(
       const qty = toUnits(result.qty, 8);
       if (qty > quantity || (result.status === "FILLED" && qty !== quantity) ||
           (result.status === "PARTIAL_CANCELLED" && qty >= quantity)) throw Error("quantidade IOC inválida");
+      const amount = toUnits(result.gross_brl, 2), fee = toUnits(result.fee_brl, 2);
       const now = clock();
       check(now);
+      if (buying && qty && policy.checkFill && !policy.checkFill(intent, amount + fee, qty)) {
+        throw Error("custo do fill excede o cenário dimensionado");
+      }
       return ledger.settleIoc({
         id, fingerprint, side: intent.side, symbol: intent.symbol, runId: market.run_id,
-        reservation: intent.reserveCents, qty, amount: toUnits(result.gross_brl, 2), fee: toUnits(result.fee_brl, 2),
+        reservation: intent.reserveCents, qty, dueMs: intent.dueMs, lotId: intent.lotId, amount, fee,
         sequence: result.sequence, fxSnapshotId: result.fx_snapshot_id, averagePrice: result.average_price,
         result: result.status, reason: result.reason,
       }, now);

@@ -127,7 +127,7 @@ def freeze_inputs(paths,target,cutoff):
                     digest.update(normalized);dst.write(normalized)
     return out,digest.hexdigest()
 
-def train(paths,start,cutoff,output,store):
+def train(paths,start,cutoff,output,store,*,features=None):
     from axiom_research import HORIZONS,FEATURES,MINUTE,load_minutes,fit_horizon
     if cutoff<start+44*DAY:raise ValueError("44 calendar days have not elapsed")
     quality=scan(paths,cutoff)
@@ -138,14 +138,15 @@ def train(paths,start,cutoff,output,store):
     data,sha=freeze_inputs(paths,output/"dataset",cutoff)
     frame=load_minutes([data])
     if any(k not in frame for k in FEATURES):raise ValueError("incomplete structural features")
+    selected=FEATURES if features is None else tuple(features)
     manifests=[]
     for h in HORIZONS:
-        manifests.append(fit_horizon(frame,h,start,output/"models"/str(h)))
-    result={"mode":"RESEARCH_ONLY","version":VERSION,"start_ms":start,"as_of_ms":cutoff,
+        manifests.append(fit_horizon(frame,h,start,output/"models"/str(h),features=selected,threads=1))
+    result={"mode":"RESEARCH_ONLY","version":VERSION,"start_ms":start,"as_of_ms":cutoff,"trained_at_ms":utc_ms(),
             "data_sha256":sha,"horizons":manifests,"paper_authorized":False,
             "blockers":["prospective holdout","cost-aware replay","effective sample size","human approval"]}
     write_json(output/"manifest.json",result)
-    store.evidence("FORECAST",cutoff,{"data_sha256":sha,"metrics":[m["metrics"] for m in manifests],"mode":"RESEARCH_ONLY"})
+    store.evidence("FORECAST",result["trained_at_ms"],{"data_sha256":sha,"metrics":[m["metrics"] for m in manifests],"mode":"RESEARCH_ONLY"})
     return result
 
 def main():
@@ -156,6 +157,7 @@ def main():
     sub.add_parser("scan")
     sub.add_parser("ioc")
     sub.add_parser("tick")
+    sub.add_parser("cycle")
     sub.add_parser("experiment")
     sub.add_parser("replay").add_argument("--decisions")
     t=sub.add_parser("train");t.add_argument("--start-ms",type=int,required=True);t.add_argument("--output",required=True)
@@ -169,6 +171,10 @@ def main():
             return 0
         except (ValueError, TypeError, KeyError, ArithmeticError):
             return 1
+    request = None
+    if a.cmd=="cycle":
+        from axiom_operational import read_operational_request
+        request=read_operational_request(sys.stdin.buffer)
     from axiom_experiments import ExperimentQueue,run_next
     state=Path(a.state);state.mkdir(parents=True,exist_ok=True)
     store=Science(state/"science.sqlite");cutoff=utc_ms()
@@ -192,9 +198,43 @@ def main():
         elif a.cmd=="replay":
             result=replay(paths,load_decisions(a.decisions) if a.decisions else (),cutoff)
             result["evidence_id"]=store.evidence("EXECUTION_REPLAY",cutoff,result)
+        elif a.cmd=="cycle":
+            from axiom_snapshots import advance_snapshots
+            from axiom_prospective import advance_prospective
+            from axiom_training import trained_models
+            from axiom_operational import run_operational
+            snapshots=advance_snapshots(paths,cutoff,state)
+            candidate,baseline=trained_models(store)
+            validation=advance_prospective(store,paths,cutoff,state,candidate,baseline)
+            forecast={}
+            if candidate and not snapshots["backlog"] and not snapshots["late_records"]:
+                from axiom_forecast import issue_online
+                from axiom_experiments import SIMPLE
+                from axiom_shadow import record_online_decisions
+                forecast=issue_online(store,candidate,state,cutoff)
+                record_online_decisions(store,forecast)
+                if baseline:
+                    baseline_forecast=issue_online(store,baseline,state,cutoff,expected_features=SIMPLE)
+                    record_online_decisions(store,baseline_forecast)
+            operational=run_operational(store,state,request,snapshots,
+                forecast.get("model_hash"),forecast,cutoff,now_ms=utc_ms)
+            result={**quality,"evidence_id":eid,"cycle":{"snapshots":snapshots,
+                    "validation":validation,"forecast":forecast,"operational":operational}}
         elif a.cmd=="experiment":
-            result={**quality,"evidence_id":eid,
-                    "experiment":run_next(store,paths,cutoff,state,quality,freeze_inputs)}
+            from axiom_training import run_training
+            training=run_training(store,paths,cutoff,state,quality,train)
+            experiment={"status":"WAITING_TRAINING"}
+            validation={"status":"WAITING_MODELS"}
+            if training["status"]=="DONE":
+                from axiom_training import trained_models
+                from axiom_prospective import advance_prospective
+                from axiom_shadow import build_day,prepare_holdout
+                candidate,baseline=trained_models(store)
+                validation=advance_prospective(store,paths,cutoff,state,candidate,baseline,
+                                                build_day=build_day,prepare_holdout=prepare_holdout)
+                experiment=run_next(store,paths,cutoff,state,quality,freeze_inputs)
+            result={**quality,"evidence_id":eid,"training":training,"experiment":experiment,
+                    "prospective":validation}
         elif a.cmd=="tick":
             scheduler=Scheduler(store)
             scheduler.recover()
@@ -214,12 +254,12 @@ def main():
                     "supervisor_configured":bool(handlers),"jobs":[{k:v for k,v in j.items() if k!="detail"} for j in scheduler.status()]}
         else:
             result=review(store,a.id,cutoff,VERSION,a.question,review_context(cutoff))
-        write_json(state/("last_experiment.json" if a.cmd=="experiment" else "last_result.json"),result);print(canonical(result))
+        write_json(state/("last_experiment.json" if a.cmd=="experiment" else "last_cycle.json" if a.cmd=="cycle" else "last_result.json"),result);print(canonical(result))
     except Exception as e:
         # Do not leak credential, HTTP body or stack via machine-readable status.
         result={"stage":"COLLECT_ONLY","paper_authorized":False,"error_type":type(e).__name__}
         if isinstance(e,ValueError):result["detail"]=str(e)[:300]
-        write_json(state/("last_experiment.json" if a.cmd=="experiment" else "last_result.json"),result);print(canonical(result),file=sys.stderr)
+        write_json(state/("last_experiment.json" if a.cmd=="experiment" else "last_cycle.json" if a.cmd=="cycle" else "last_result.json"),result);print(canonical(result),file=sys.stderr)
         return 1
     finally:store.close()
     return 0

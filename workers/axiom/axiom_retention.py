@@ -15,7 +15,7 @@ CHUNK_BYTES = 1024**2
 DATED_LOG = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2})?\.ndjson")
 
 
-def _period(name):
+def segment_period(name):
     if not DATED_LOG.fullmatch(name):
         return None
     stamp = name.removesuffix(".ndjson")
@@ -29,10 +29,11 @@ def _period(name):
 def log_paths(root):
     """Prefer the raw copy if an interrupted archive left both copies present."""
     root = Path(root).resolve()
-    paths = {}
-    for path in sorted(root.glob("*.ndjson.gz")) + sorted(root.glob("*.ndjson")):
-        if path.is_file() and not path.is_symlink():
-            paths[path.name.removesuffix(".gz")] = path
+    raw = {path.name: path for path in root.glob("*.ndjson")
+           if path.is_file() and not path.is_symlink()}
+    paths = {path.name.removesuffix(".gz"): path for path in root.glob("*.ndjson.gz")
+             if path.is_file() and not path.is_symlink()}
+    paths.update(raw)
     return [paths[name] for name in sorted(paths)]
 
 
@@ -140,7 +141,7 @@ def archive_expired(root, cutoff, *, cap_bytes=LOG_CAP_BYTES):
     covered_hours = set()
     measured_bytes = 0
     for name, size in (archives | raw).items():
-        period = _period(name)
+        period = segment_period(name)
         if period is None:
             continue
         start, hours = period

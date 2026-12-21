@@ -127,3 +127,87 @@ test("pausar durante o match impede liquidação e libera o ciclo sem débito", 
   assert.equal(runner.status().execution.busy,false);
  }finally{db.close();}
 });
+
+test("ciclo oficial usa dossiê congelado, aprovação vinculada e watchdog persistente", async () => {
+ const {createHash}=await import("node:crypto");
+ const {mkdtempSync,rmSync}=await import("node:fs");
+ const {tmpdir}=await import("node:os");
+ const {join}=await import("node:path");
+ const {createAxiomAuthority}=await import("../server/modules/axiom-authority.ts");
+ const {createAxiomPaperCycle}=await import("../server/modules/axiom-paper-cycle.ts");
+ const temp=mkdtempSync(join(tmpdir(),"axiom-paper-"));
+ const sciencePath=join(temp,"science.sqlite");
+ const science=new DatabaseSync(sciencePath), db=new DatabaseSync(":memory:");
+ try{
+  const minute=Date.parse("2026-11-26T20:00:00-03:00");
+  let now=minute+1000;
+  const model="a".repeat(64), day=86_400_000;
+  const proofBody=JSON.stringify({protocol:"AXIOM_PROSPECTIVE_V1",holdout_id:"stable",strategy_version:"1.0.0",
+    freeze_ms:minute-40*day,start_ms:minute-35*day,end_ms:minute-day,
+    arms:{topology:{model_hash:model,closed_trades:100,mature_forecasts:200,effective_days:25,
+      daily_ci95_lower:1,weekly_ci95_lower:0.5,eligible_for_human_review:true,
+      gates:{sample:true,paired_improvement:true,stress:true,drawdown:true,coverage:true,accounting:true}}}});
+  const proofTs=minute;
+  const evidenceId=createHash("sha256").update('{"body":'+proofBody+',"kind":"EXPERIMENT","ts":'+proofTs+'}').digest("hex");
+  science.exec(`CREATE TABLE evidence(id TEXT PRIMARY KEY,ts INTEGER,kind TEXT,body TEXT);
+  CREATE TABLE prospective_protocols(evidence_id TEXT);
+  CREATE TABLE operational_signals(id TEXT PRIMARY KEY,symbol TEXT,ts INTEGER,body TEXT,evidence_id TEXT,strategy_version TEXT,model_hash TEXT)`);
+  science.prepare("INSERT INTO evidence VALUES(?,?,?,?)").run(evidenceId,proofTs,"EXPERIMENT",proofBody);
+  const authority=createAxiomAuthority(db,sciencePath);
+  assert.throws(()=>authority.approve(evidenceId,"topology",now),/indisponível/);
+  science.prepare("INSERT INTO prospective_protocols VALUES(?)").run(evidenceId);
+  assert.equal(authority.approval(now),null);
+
+  const signalBody=JSON.stringify({protocol:"AXIOM_OPERATIONAL_SIGNAL_V1",symbol:"BTCUSDT",generated_ms:now,
+    strategy_version:"1.0.0",model_hash:model,evidence_id:evidenceId,minute_ms:minute,horizon:5,debit_cents:10000,
+    book_sequence:100,run_id:"fresh",fx_snapshot_id:"fx1",fx_ask:"5.11",max_cost_brl_per_unit:"50000",
+    late_records:0,backlog:false,coverage:.90,mature_forecasts:200,width:.01,
+    width_p90:.02,net_mean_lcb:.01,effective_tail:40,drift_psi:.1,utility_brl:1,quantity:"0.002"});
+  const signalId=createHash("sha256").update(signalBody).digest("hex");
+  science.prepare("INSERT INTO operational_signals VALUES(?,?,?,?,?,?,?)")
+    .run(signalId,"BTCUSDT",now,signalBody,evidenceId,"1.0.0",model);
+  let sequence=100, calls=0;
+  const events:string[]=[];
+  const market=(symbol:string)=>({run_id:"fresh",book:{symbol,seq:sequence,event_ms:now,receive_ms:now,
+    bids:[["9500","2"]],asks:[["9501","2"]]},
+   fx:{bid:"5.10",ask:"5.11",snapshot_id:"fx1",receive_ms:now},
+   rules:{qty_step:"0.001",min_qty:"0.001",min_notional:"5",max_qty:"10"}});
+  const matcher:Parameters<typeof createAxiomPaperCycle>[5]=async (request)=>{
+   calls++;
+   return {id:request.intent.id,status:"FILLED",reason:"IOC",qty:request.intent.quantity,gross_brl:"98.00",fee_brl:"0.10",
+    average_price:"9500",sequence:request.book.seq,fx_snapshot_id:request.fx.snapshot_id};
+  };
+  const ledger=new AxiomLedger(db), cycle=createAxiomPaperCycle(ledger,authority,sciencePath,market,kind=>events.push(kind),matcher,()=>now);
+  cycle.resume();
+  await cycle.watchdog();
+  assert.equal(calls,0);
+  authority.approve(evidenceId,"topology",now++);
+  await cycle.watchdog();
+  now+=1000;
+  sequence++;
+  await cycle.watchdog();
+  assert.deepEqual(events,["PAPER_ENTRY"]);
+  assert.equal(cycle.status().openLots,1);
+  assert.equal(ledger.openLots()[0].due_ms,minute+300000);
+  now=minute+60_000+6500;
+  const lot=ledger.openLots()[0];
+  const exitBody=JSON.stringify({protocol:"AXIOM_OPERATIONAL_EXIT_V1",lot_id:lot.id,symbol:lot.symbol,
+    model_hash:model,evidence_id:evidenceId,minute_ms:minute+60_000,generated_ms:now,reason:"NO_NET_HOLD_ADVANTAGE",
+    net_hold_advantage:-1});
+  science.exec("CREATE TABLE operational_exits(lot_id TEXT,ts INTEGER,id TEXT,body TEXT)");
+  science.prepare("INSERT INTO operational_exits VALUES(?,?,?,?)")
+    .run(lot.id,now,createHash("sha256").update(exitBody).digest("hex"),exitBody);
+  authority.revoke(now);
+  const recovered=createAxiomPaperCycle(new AxiomLedger(db),authority,sciencePath,market,kind=>events.push(kind),matcher,()=>now);
+  assert.equal(recovered.status().overdue,0);
+  await recovered.watchdog();
+  assert.equal(recovered.status().overdue,1);
+  now+=1000;
+  sequence++;
+  await recovered.watchdog();
+  assert.deepEqual(events,["PAPER_ENTRY","EXIT_TRIGGER","PAPER_EXIT"]);
+  assert.equal(recovered.status().openLots,0);
+  assert.equal(recovered.status().positions.length,0);
+  assert.equal(recovered.status().remaining,190190);
+ }finally{science.close();db.close();rmSync(temp,{recursive:true,force:true});}
+});

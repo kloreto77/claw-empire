@@ -1,6 +1,6 @@
 const { app, BrowserWindow, Menu, dialog } = require("electron");
 const { spawn } = require("node:child_process");
-const { randomBytes } = require("node:crypto");
+const { randomBytes, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
@@ -140,6 +140,78 @@ async function startBackend() {
   throw new Error("Local server did not start. See desktop-backend.log.");
 }
 
+function axiomRequest(type, details = {}) {
+  const target = child;
+  if (!target?.connected) return Promise.reject(new Error("Servidor da Mesa indisponível."));
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const finish = (error, result) => {
+      clearTimeout(deadline);
+      target.off("message", receive);
+      if (error) reject(new Error(error));
+      else resolve(result);
+    };
+    const receive = (message) => {
+      if (message?.type === "mesa-axiom-reply" && message.id === id) finish(message.result?.error, message.result);
+    };
+    const deadline = setTimeout(() => finish("Servidor da Mesa não respondeu."), 5000);
+    target.on("message", receive);
+    target.send({ type, id, ...details }, (error) => {
+      if (error) finish("Servidor da Mesa indisponível.");
+    });
+  });
+}
+
+async function confirmAxiom(revoke = false) {
+  try {
+    if (revoke) {
+      const choice = await dialog.showMessageBox(window, {
+        type: "warning",
+        message: "Revogar aprovação do AXIOM?",
+        detail: "Novas entradas ficam bloqueadas. As posições simuladas existentes continuam monitoradas.",
+        buttons: ["Cancelar", "Revogar"],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (choice.response === 1) await axiomRequest("mesa-axiom-revoke");
+      return;
+    }
+    const result = await axiomRequest("mesa-axiom-proof");
+    if (!result?.proofs?.length) {
+      await dialog.showMessageBox(window, { message: "Nenhum dossiê prospectivo elegível para revisão." });
+      return;
+    }
+    for (const proof of result.proofs) {
+      const choice = await dialog.showMessageBox(window, {
+        type: "question",
+        message: "Aprovar esta versão para a carteira simulada?",
+        detail: [
+          "Estratégia: " + proof.strategyVersion,
+          "Modelo: " + proof.modelVersion,
+          "Dossiê: " + proof.evidenceId + " (" + proof.arm + ")",
+          proof.days +
+            " dias, " +
+            proof.closedTrades +
+            " operações fechadas e " +
+            proof.matureForecasts +
+            " previsões maturadas.",
+          "A aprovação libera apenas intenções simuladas que passem pelos vetos matemáticos. Nenhuma ordem vai para a corretora.",
+        ].join("\n"),
+        buttons: ["Cancelar", "Aprovar", "Próximo dossiê"],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (choice.response === 1) {
+        await axiomRequest("mesa-axiom-approve", { evidenceId: proof.evidenceId, arm: proof.arm });
+        return;
+      }
+      if (choice.response === 0) return;
+    }
+  } catch (error) {
+    await dialog.showMessageBox(window, { type: "error", message: error.message });
+  }
+}
+
 function setupMenu() {
   if (smoke) return;
   const updateLabel = updateReady ? "Atualização pronta — instalar ao fechar" : "Verificar atualizações";
@@ -162,6 +234,13 @@ function setupMenu() {
           },
           { type: "separator" },
           { label: "Fechar Mesa", accelerator: "Alt+F4", click: () => app.quit() },
+        ],
+      },
+      {
+        label: "AXIOM",
+        submenu: [
+          { label: "Revisar dossiê da carteira simulada", click: () => void confirmAxiom() },
+          { label: "Revogar aprovação da carteira simulada", click: () => void confirmAxiom(true) },
         ],
       },
       { label: "Visualizar", submenu: [{ role: "reload" }, { role: "togglefullscreen" }] },

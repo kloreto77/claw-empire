@@ -40,3 +40,14 @@ def test_blocked_exit_retained_and_purchase_cancelled_on_pause():
     assert s.status()["overdue"]==1
     s.on_book(due+1000,*market(due+1000,4))
     assert s.status()["overdue"]==0
+
+
+def test_research_wallet_does_not_supply_official_approval():
+    s=ShadowCycle();t=1764172800000
+    gates=replace(good(),holdout_valid=False,human_approved=False)
+    b,f,r=market(t)
+    inputs=(t,"BTCUSDT",gates,np.zeros(800),{(5,50000):np.full(800,2.)},b,f,r)
+    result=s.decide(*inputs)
+    assert {"HOLDOUT","APPROVAL"}<=set(result["vetoes"])
+    assert s.decide(*inputs,research_shadow=True)["debit_cents"]==50000
+    assert not s.status()["paper_authorized"]

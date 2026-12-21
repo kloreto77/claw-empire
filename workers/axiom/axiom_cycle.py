@@ -14,10 +14,10 @@ ZONE=ZoneInfo("America/Sao_Paulo")
 def local(ts):
     return datetime.fromtimestamp(ts/1000,timezone.utc).astimezone(ZONE)
 def day(ts): return local(ts).date().isoformat()
-def deadline(ts,h):
+def deadline(ts,h,latency=0):
     t=local(ts)
     midnight=t.replace(hour=23,minute=59,second=59,microsecond=0)
-    return min(ts+h*60000,int(midnight.timestamp()*1000))
+    return min(ts+h*60000,int(midnight.timestamp()*1000)-latency)
 
 @dataclass
 class Lot:
@@ -70,7 +70,7 @@ class ShadowCycle:
         self._advance(ts);self.paused=True
         for id in list(self.pending):self._cancel(id,ts,"PAUSED")
     def resume(self,ts): self._advance(ts);self.paused=False
-    def decide(self,ts,symbol,gates,baseline_pnl,scenarios,book,fx,rules):
+    def decide(self,ts,symbol,gates,baseline_pnl,scenarios,book,fx,rules,*,research_shadow=False):
         self._advance(ts)
         if self.paused:return {"debit_cents":0,"reason":"PAUSED"}
         if (book.symbol!=symbol or not 0<=ts-book.receive_ms<=3000 or
@@ -80,10 +80,10 @@ class ShadowCycle:
         status=self.status()
         reserved=D(status["reserved_brl"])
         proposal=choose_allocation(gates,int(D(status["remaining_brl"])*100),
-              int((self.cash-reserved)*100),baseline_pnl,scenarios)
+              int((self.cash-reserved)*100),baseline_pnl,scenarios,research_shadow=research_shadow)
         self._record(ts,"DECISION",symbol=symbol,proposal=proposal)
         if not proposal["debit_cents"]:return proposal
-        h=proposal["horizon"];due=deadline(ts,h)
+        h=proposal["horizon"];due=deadline(ts,h,self.matcher.latency)
         # Refuse a new entry too close to the same-day liquidation deadline.
         if due-ts<self.matcher.latency*2+1000:return {"debit_cents":0,"reason":"SESSION_END"}
         amount=D(proposal["debit_cents"])/100
@@ -96,6 +96,13 @@ class ShadowCycle:
         self.pending[id]=(intent,h)
         self._record(ts,"RESERVE",id=id,symbol=symbol,amount_brl=str(amount))
         return {**proposal,"intent_id":id}
+    def request_exit(self, ts, lot_id, reason):
+        self._advance(ts)
+        lot = self.lots.get(lot_id)
+        if lot is not None and ts < lot.due:
+            lot.due = ts
+            self._record(ts, "EXIT_REQUEST", id=lot_id, reason=reason)
+
     def on_book(self,ts,book,fx,rules):
         self._advance(ts)
         # Expire orders even when their symbol does not receive an update.
@@ -114,7 +121,7 @@ class ShadowCycle:
                 basis=lot.cost*r.qty/lot.qty
                 self.cash+=r.net_brl;self.realized+=r.net_brl-basis
                 lot.qty-=r.qty;lot.cost-=basis
-                self._record(ts,"EXIT",id=id,fill=r.id,qty=str(r.qty),net_brl=str(r.net_brl),sequence=r.sequence,late=day(lot.bought_at)!=day(ts))
+                self._record(ts,"EXIT",id=id,fill=r.id,qty=str(r.qty),net_brl=str(r.net_brl),sequence=r.sequence,late=day(lot.bought_at)!=day(ts),closed=lot.qty==0)
                 if lot.qty==0:del self.lots[id]
             else:self._record(ts,"EXIT_BLOCKED",id=id,reason=r.reason)
         for id,(i,h) in list(self.pending.items()):
@@ -126,7 +133,7 @@ class ShadowCycle:
             if r.net_brl>i.reservation_brl or r.net_brl>self.cash or self.spent+r.net_brl>D(2000):raise RuntimeError("shadow accounting invariant")
             self.cash-=r.net_brl;self.spent+=r.net_brl
             # Horizon starts at decision, not fill, and cannot extend past midnight.
-            due=deadline(i.decision_ms,h)
+            due=deadline(i.decision_ms,h,self.matcher.latency)
             self.lots[id]=Lot(id,i.symbol,r.qty,r.net_brl,due,ts)
             self._record(ts,"ENTRY",id=id,qty=str(r.qty),net_brl=str(r.net_brl),sequence=r.sequence,due=due)
         return self.status()

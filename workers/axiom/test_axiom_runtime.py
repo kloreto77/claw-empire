@@ -18,3 +18,19 @@ def test_scan_real_record_contract_and_frozen_cutoff(tmp_path):
     with pytest.raises(ValueError,match="44 calendar"):
         train([f],0,100000,tmp_path/"model",s)
     s.close()
+
+
+def test_cycle_on_empty_collector_keeps_paper_blocked(tmp_path, capsys, monkeypatch):
+    from axiom_runtime import main
+    import json
+    root = tmp_path / "logs"
+    root.mkdir()
+    import io
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO()))
+    monkeypatch.setattr("sys.argv", ["axiom_runtime", "--data", str(root),
+                                    "--state", str(tmp_path / "state"), "cycle"])
+    assert main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["paper_authorized"] is False
+    assert result["cycle"]["snapshots"]["snapshots"] == 0
+    assert result["cycle"]["validation"]["status"] == "WAITING_MODELS"
