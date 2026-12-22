@@ -64,7 +64,9 @@ export function universe(info:Info[],tickers:Ticker[]){
 }
 export function installAxiom(app:Express,db:DatabaseSync,logsDir:string){
   const root=join(logsDir,"axiom-01");mkdirSync(root,{recursive:true});
-  db.exec("CREATE TABLE IF NOT EXISTS axiom_events(id TEXT PRIMARY KEY,ts INTEGER NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL); CREATE INDEX IF NOT EXISTS axiom_event_ts ON axiom_events(ts);");
+  db.exec("CREATE TABLE IF NOT EXISTS axiom_events(id TEXT PRIMARY KEY,ts INTEGER NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL); CREATE INDEX IF NOT EXISTS axiom_event_ts ON axiom_events(ts); CREATE TABLE IF NOT EXISTS axiom_runtime_preferences(id INTEGER PRIMARY KEY CHECK(id=1), resume_collection INTEGER NOT NULL CHECK(resume_collection IN (0,1)));");
+  const saveResume = (enabled:boolean) => db.prepare("INSERT INTO axiom_runtime_preferences(id,resume_collection) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET resume_collection=excluded.resume_collection").run(enabled?1:0);
+  const resumeRequested = () => (db.prepare("SELECT resume_collection FROM axiom_runtime_preferences WHERE id=1").get() as {resume_collection:number}|undefined)?.resume_collection === 1;
   const minuteFeatures=new MinuteFeatures(),ledger=new AxiomLedger(db),worker=createAxiomWorker(root,join(root,"science"),()=>{disk=diskUsage();});
   const sciencePath=join(root,"science","science.sqlite");
   const authority=createAxiomAuthority(db,sciencePath);
@@ -127,7 +129,7 @@ export function installAxiom(app:Express,db:DatabaseSync,logsDir:string){
     disk+=queueBytes;queue=[];queueBytes=0;
   }
   function clear(){epoch++;abort?.abort();abort=null;if(retry)clearTimeout(retry);retry=null;if(sampler)clearInterval(sampler);sampler=null;if(ws){ws.removeAllListeners();ws.on("error",()=>{});ws.terminate();ws=null;}books.clear();buffers.clear();minuteFeatures.reset();valid=0;fx=null;marketRules={};}
-  function stop(reason:string){entryRequested=false;paper.pause();
+  function stop(reason:string){entryRequested=false;paper.pause();try{saveResume(false);}catch(e){error=`Falha ao persistir parada: ${String(e)}`;}
     if(paper.hasPositions()){
       monitorOnly=true;
       event("PAUSED",reason+" Mantendo o acompanhamento das posições abertas.");
@@ -138,7 +140,7 @@ export function installAxiom(app:Express,db:DatabaseSync,logsDir:string){
   function fault(e:unknown,delay?:number){
     error=e instanceof Error?e.message:String(e);paper.pause();clear();
     try{flush();event("MARKET_GAP",error);}catch{desired=false;}
-    if(!desired||/armazenamento|ENOSPC|EDQUOT/.test(error)){desired=false;stage="BLOCKED";return;}
+    if(!desired||/armazenamento|ENOSPC|EDQUOT/.test(error)){desired=false;try{saveResume(false);}catch{/* database may be full */}stage="BLOCKED";return;}
     stage="RECONNECTING";const wait=Math.max(delay??0,backoff)+Math.floor(Math.random()*2000);backoff=Math.min(300000,backoff*2);
     retry=setTimeout(()=>{if(desired)void connect();},wait);retry.unref();
   }
@@ -270,6 +272,7 @@ export function installAxiom(app:Express,db:DatabaseSync,logsDir:string){
       db.prepare("INSERT INTO agents(id,name,name_ko,name_ja,name_zh,department_id,workflow_pack_key,role,personality) VALUES(?,?,?,?,?,?,?,?,?)").run(AXIOM_ID,"AXIOM","AXIOM","AXIOM","AXIOM",department,"development","junior","AXIOM V1: operador quantitativo em COLLECT_ONLY. Dados reais, execução exclusivamente simulada; IA não autoriza ordens. Método completo exige treinamento, calibração, ledger e aprovação humana.");
       event("REGISTERED","Operador registrado sem modelo ou autorização de ordens.");
     }
+    saveResume(true);
     if(!desired){desired=true;event("START","Coleta pública solicitada.");void connect();if(worker.status().available){worker.tick();worker.cycle();}}
     monitorOnly=false;
     entryRequested=true;
@@ -304,8 +307,11 @@ export function installAxiom(app:Express,db:DatabaseSync,logsDir:string){
   }
   if(process.connected&&process.env.MESA_LOCAL_MODE==="true")process.on("message",control);
   setImmediate(()=>{
-    if(paper.hasPositions()){
-      monitorOnly=true;desired=true;void connect();
+    const resume=resumeRequested();
+    if(!desired && db.prepare("SELECT 1 FROM agents WHERE id=?").get(AXIOM_ID) && (resume || paper.hasPositions())){
+      monitorOnly=!resume;desired=true;
+      event("START",resume?"Retomando coleta solicitada anteriormente; novas entradas permanecem pausadas.":"Retomando acompanhamento de posições simuladas abertas; novas entradas permanecem pausadas.");
+      void connect();if(worker.status().available){worker.tick();worker.cycle();}
     }
   });
   const close=()=>{paper.pause();desired=false;clearInterval(paperTimer);clearInterval(scanTimer);process.off("message",control);worker.stop();clear();try{flush();}catch(e){console.error("[AXIOM] flush",e);}};

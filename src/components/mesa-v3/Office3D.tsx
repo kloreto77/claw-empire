@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import Office, { statusName } from "./Office";
 import type { Agent } from "../../types";
+import { request } from "../../api/core";
+import { axiomOfficeStatus } from "./axiom-office-status";
 
 type Props = ComponentProps<typeof Office> & {
   connected: boolean;
@@ -19,20 +21,58 @@ export default function Office3D(props: Props) {
   const [failed, setFailed] = useState(false);
   const [ready, setReady] = useState(false);
   const busy = useRef(false);
-  const roster = useMemo(() => [...props.agents].sort((a,b)=>Number(a.created_at)-Number(b.created_at)||a.id.localeCompare(b.id)), [props.agents]);
+  const [axiomStatus, setAxiomStatus] = useState<{stage: string} | null>(null);
+  const hasAxiom = props.agents.some(a => a.id === "axiom-01");
+  useEffect(() => {
+    if (!props.connected || !hasAxiom) { setAxiomStatus(null); return; }
+    let live = true, loading = false;
+    const refresh = async () => {
+      if (loading) return;
+      loading = true;
+      const controller = new AbortController();
+      const deadline = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        const status = await request<{stage: string}>("/api/desk/axiom/status", {signal: controller.signal});
+        if (live) setAxiomStatus(status);
+      } catch {
+        if (live) setAxiomStatus(null);
+      } finally { window.clearTimeout(deadline); loading = false; }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 2000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [props.connected, hasAxiom]);
+  const roster = useMemo(() => {
+    const sorted = [...props.agents].sort((a,b)=>Number(a.created_at)-Number(b.created_at)||a.id.localeCompare(b.id));
+    const axiom = sorted.find(a=>a.id === "axiom-01");
+    if (!axiom) return sorted;
+    // Preserve all database records. Only project AXIOM into an untouched default avatar.
+    const vacant = [...sorted].reverse().find(a =>
+      a.id !== axiom.id && /^Agente 0[1-8]$/.test(a.name) &&
+      a.sprite_number === Number(a.name.slice(-2)) && a.status === "idle" &&
+      !a.cli_provider && !a.api_provider_id && !a.oauth_account_id && !a.api_model && !a.cli_model &&
+      !a.personality && !a.current_task_id && !a.stats_tasks_done && !a.stats_xp &&
+      !props.tasks.some(t=>t.assigned_agent_id === a.id) &&
+      !props.market?.accounts.some(account=>account.agent_id === a.id && account.trades > 0));
+    if (!vacant) return sorted;
+    const projected = sorted.filter(a=>a.id !== axiom.id);
+    projected[projected.findIndex(a=>a.id === vacant.id)] = axiom;
+    return projected;
+  }, [props.agents, props.tasks, props.market]);
   const seated = roster.slice(0,12);
   const rosterKey = JSON.stringify(seated.map(a=>a.id));
   const payload = {type:"mesa:snapshot", connected:props.connected, inlineCreate:props.inlineCreate,
     agents:seated.map((a,i)=>{
       const account=props.market?.accounts.find(row=>row.agent_id===a.id);
       const traded=Boolean(account && account.trades>0);
-      return {id:i+1,name:a.name,role:roleLabels[a.role]??a.role,operational:statusName(a),working:a.status==="working",
+      const actual = a.id === "axiom-01" ? axiomOfficeStatus(props.connected ? axiomStatus : null) : null;
+      return {id:i+1,name:a.name,role:roleLabels[a.role]??a.role,operational:actual?.label ?? statusName(a),working:actual?.working ?? (a.status==="working"),
         pnl:traded && account && props.market ? (account.equity-props.market.initial_cents)/100 : null,
         score:traded && account ? account.return_pct-account.drawdown_pct*.5 : null};
     })};
   const latest = useRef({props,seated,payload}); latest.current={props,seated,payload};
   const send = ()=>frame.current?.contentWindow?.postMessage(latest.current.payload,location.origin);
-  useEffect(()=>{send();},[props.agents,props.market,props.connected,props.inlineCreate,rosterKey]);
+  useEffect(()=>{send();},[props.agents,props.market,props.connected,props.inlineCreate,rosterKey,axiomStatus]);
   useEffect(()=>{
     setReady(false);setFailed(false);
     if(fallback)return;
